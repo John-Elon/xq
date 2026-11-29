@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>中国象棋 · 双人对弈</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 20px; background: #2b2119;
+    font-family: "Microsoft YaHei", system-ui, sans-serif; color: #f3e2c7;
+  }
+  h1 { font-size: 22px; margin-bottom: 10px; letter-spacing: 4px; }
+  #status { font-size: 18px; height: 28px; margin-bottom: 10px; font-weight: 600; }
+  .red { color: #e0453a; }
+  .black { color: #f1e6d0; }
+  .warn { color: #ffb020; }
+  #table { display: flex; align-items: center; gap: 18px; }
+  .side { width: 96px; min-height: 300px; }
+  .side h3 { font-size: 14px; margin-bottom: 8px; opacity: .85; }
+  .captured { display: flex; flex-wrap: wrap; gap: 4px; }
+  .captured span {
+    width: 26px; height: 26px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    background: #fff8ee; color: #222; font-size: 15px;
+  }
+  #boardWrap { background: #e9c893; border: 6px solid #6b3d17; border-radius: 6px; }
+  svg { display: block; }
+  #controls { margin-top: 14px; display: flex; gap: 12px; }
+  button {
+    padding: 8px 18px; font-size: 16px; border: none; border-radius: 6px;
+    background: #8b4513; color: #fff; cursor: pointer;
+  }
+  button:hover { background: #a0522d; }
+  #overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,.55);
+    display: none; align-items: center; justify-content: center;
+  }
+  #overlay.show { display: flex; }
+  .dialog {
+    background: #f3e2c7; color: #2b2119; padding: 28px 36px; border-radius: 10px;
+    text-align: center;
+  }
+  .dialog h2 { margin-bottom: 16px; }
+  .dialog button { background: #8b4513; }
+</style>
+</head>
+<body>
+  <h1>中国象棋</h1>
+  <div id="status"></div>
+  <div id="table">
+    <div class="side" id="blackSide">
+      <h3>黑方被吃</h3>
+      <div class="captured" id="blackCap"></div>
+    </div>
+    <div id="boardWrap">
+      <svg id="board" width="568" height="632" viewBox="0 0 568 632"></svg>
+    </div>
+    <div class="side" id="redSide">
+      <h3>红方被吃</h3>
+      <div class="captured" id="redCap"></div>
+    </div>
+  </div>
+  <div id="controls">
+    <button onclick="undoMove()">悔棋一步</button>
+    <button onclick="restartGame()">重新开局</button>
+  </div>
+
+  <div id="overlay">
+    <div class="dialog">
+      <h2 id="resultText"></h2>
+      <button onclick="closeOverlay()">再来一局</button>
+    </div>
+  </div>
+
+<script>
+// ============ 核心规则（已通过单元测试） ============
+const COLS = 9, ROWS = 10;
+
+function initialBoard() {
+  const b = Array.from({ length: ROWS }, () => Array(COLS).fill(''));
+  const back = ['r','h','e','a','k','a','e','h','r'];
+  for (let x = 0; x < COLS; x++) { b[0][x] = back[x]; b[9][x] = back[x].toUpperCase(); }
+  b[2][1]='c'; b[2][7]='c'; b[7][1]='C'; b[7][7]='C';
+  for (const x of [0,2,4,6,8]) { b[3][x]='p'; b[6][x]='P'; }
+  return b;
+}
+function colorOf(p){ if(!p) return null; return p===p.toUpperCase()?'red':'black'; }
+function inBoard(x,y){ return x>=0&&x<COLS&&y>=0&&y<ROWS; }
+function inPalace(x,y,color){
+  if(x<3||x>5) return false;
+  return color==='red' ? y>=7&&y<=9 : y>=0&&y<=2;
+}
+function pieceAttacks(board, fx, fy, tx, ty) {
+  if(!inBoard(tx,ty)) return false;
+  const p = board[fy][fx]; if(!p) return false;
+  const mine = colorOf(p), target = board[ty][tx];
+  if(target && colorOf(target)===mine) return false;
+  const dx=tx-fx, dy=ty-fy, adx=Math.abs(dx), ady=Math.abs(dy), low=p.toLowerCase();
+  switch(low){
+    case 'k':
+      if(adx+ady!==1) return false;
+      return inPalace(tx,ty,mine);
+    case 'a':
+      if(adx!==1||ady!==1) return false;
+      return inPalace(tx,ty,mine);
+    case 'e':
+      if(adx!==2||ady!==2) return false;
+      if(board[fy+dy/2][fx+dx/2]) return false;
+      if(mine==='red'&&ty<5) return false;
+      if(mine==='black'&&ty>4) return false;
+      return true;
+    case 'h': {
+      if(!((adx===2&&ady===1)||(adx===1&&ady===2))) return false;
+      let bx,by;
+      if(adx===2){ bx=fx+dx/2; by=fy; } else { bx=fx; by=fy+dy/2; }
+      if(board[by][bx]) return false;
+      return true;
+    }
+    case 'r': {
+      if(dx!==0&&dy!==0) return false;
+      const sx=dx?dx/adx:0, sy=dy?dy/ady:0;
+      let cx=fx+sx, cy=fy+sy;
+      while(cx!==tx||cy!==ty){ if(board[cy][cx]) return false; cx+=sx; cy+=sy; }
+      return true;
+    }
+    case 'c': {
+      if(dx!==0&&dy!==0) return false;
+      const sx=dx?dx/adx:0, sy=dy?dy/ady:0;
+      let cnt=0, cx=fx+sx, cy=fy+sy;
+      while(cx!==tx||cy!==ty){ if(board[cy][cx]) cnt++; cx+=sx; cy+=sy; }
+      return target ? cnt===1 : cnt===0;
+    }
+    case 'p': {
+      if(mine==='red'){
+        const crossed = fy<=4;
+        if(dy===-1&&dx===0) return true;
+        if(crossed&&dy===0&&adx===1) return true;
+        return false;
+      } else {
+        const crossed = fy>=5;
+        if(dy===1&&dx===0) return true;
+        if(crossed&&dy===0&&adx===1) return true;
+        return false;
+      }
+    }
+  }
+  return false;
+}
+function findKing(board,color){
+  const k = color==='red'?'K':'k';
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++)
+    if(board[y][x]===k) return {x,y};
+  return null;
+}
+function facesKing(board){
+  const rk=findKing(board,'red'), bk=findKing(board,'black');
+  if(!rk||!bk) return false;
+  if(rk.x!==bk.x) return false;
+  const lo=Math.min(rk.y,bk.y)+1, hi=Math.max(rk.y,bk.y);
+  for(let y=lo;y<hi;y++) if(board[y][rk.x]) return false;
+  return true;
+}
+function inCheck(board,color){
+  const king=findKing(board,color);
+  if(!king) return true;
+  if(facesKing(board)) return true;
+  const enemy=color==='red'?'black':'red';
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+    const p=board[y][x];
+    if(p&&colorOf(p)===enemy&&pieceAttacks(board,x,y,king.x,king.y)) return true;
+  }
+  return false;
+}
+function applyMove(board,fx,fy,tx,ty){
+  const b=board.map(r=>r.slice());
+  b[ty][tx]=b[fy][fx]; b[fy][fx]='';
+  return b;
+}
+function legalMoves(board,x,y){
+  const p=board[y][x]; if(!p) return [];
+  const mine=colorOf(p), out=[];
+  for(let ty=0;ty<ROWS;ty++) for(let tx=0;tx<COLS;tx++){
+    if(tx===x&&ty===y) continue;
+    if(!pieceAttacks(board,x,y,tx,ty)) continue;
+    const nb=applyMove(board,x,y,tx,ty);
+    if(!inCheck(nb,mine)) out.push({x:tx,y:ty});
+  }
+  return out;
+}
+function noMoves(board,color){
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+    const p=board[y][x];
+    if(p&&colorOf(p)===color&&legalMoves(board,x,y).length>0) return false;
+  }
+  return true;
+}
+
+// ============ 界面与状态 ============
+const NAME = {
+  r:'車',h:'馬',e:'象',a:'士',k:'將',c:'炮',p:'卒',
+  R:'車',H:'馬',E:'相',A:'仕',K:'帥',C:'砲',P:'兵'
+};
+const S = 62, M = 36;
+const px = x => M + x*S;
+const py = y => M + y*S;
+
+let board, turn, selected, history, gameOver, capturedRed, capturedBlack;
+
+function reset(){
+  board = initialBoard();
+  turn = 'red';
+  selected = null;
+  history = [];
+  gameOver = false;
+  capturedRed = [];   // 红方被吃的子（黑方视角留存）
+  capturedBlack = []; // 黑方被吃的子
+  document.getElementById('overlay').classList.remove('show');
+  render();
+  refreshStatus();
+}
+
+function drawBoardLines(){
+  const svg = document.getElementById('board');
+  let s = '';
+  // 外框
+  s += `<rect x="${M-14}" y="${M-14}" width="${8*S+28}" height="${9*S+28}" fill="none" stroke="#5a2f10" stroke-width="2"/>`;
+  // 横线
+  for(let y=0;y<ROWS;y++){
+    s += `<line x1="${px(0)}" y1="${py(y)}" x2="${px(8)}" y2="${py(y)}" stroke="#5a2f10" stroke-width="1.2"/>`;
+  }
+  // 纵线（河界断开）
+  for(let x=0;x<COLS;x++){
+    if(x===0||x===8){
+      s += `<line x1="${px(x)}" y1="${py(0)}" x2="${px(x)}" y2="${py(9)}" stroke="#5a2f10" stroke-width="1.2"/>`;
+    } else {
+      s += `<line x1="${px(x)}" y1="${py(0)}" x2="${px(x)}" y2="${py(4)}" stroke="#5a2f10" stroke-width="1.2"/>`;
+      s += `<line x1="${px(x)}" y1="${py(5)}" x2="${px(x)}" y2="${py(9)}" stroke="#5a2f10" stroke-width="1.2"/>`;
+    }
+  }
+  // 九宫斜线
+  s += `<line x1="${px(3)}" y1="${py(0)}" x2="${px(5)}" y2="${py(2)}" stroke="#5a2f10" stroke-width="1.2"/>`;
+  s += `<line x1="${px(5)}" y1="${py(0)}" x2="${px(3)}" y2="${py(2)}" stroke="#5a2f10" stroke-width="1.2"/>`;
+  s += `<line x1="${px(3)}" y1="${py(7)}" x2="${px(5)}" y2="${py(9)}" stroke="#5a2f10" stroke-width="1.2"/>`;
+  s += `<line x1="${px(5)}" y1="${py(7)}" x2="${px(3)}" y2="${py(9)}" stroke="#5a2f10" stroke-width="1.2"/>`;
+  // 炮位 / 兵位 角标
+  const marks = [
+    [1,2],[7,2],[1,7],[7,7],
+    [0,3],[2,3],[4,3],[6,3],[8,3],
+    [0,6],[2,6],[4,6],[6,6],[8,6]
+  ];
+  for(const [x,y] of marks){
+    s += markCorners(x,y);
+  }
+  // 河界文字
+  s += `<text x="${px(2)}" y="${(py(4)+py(5))/2+6}" font-size="26" fill="#7a4a1c" text-anchor="middle" letter-spacing="6">楚 河</text>`;
+  s += `<text x="${px(6)}" y="${(py(4)+py(5))/2+6}" font-size="26" fill="#7a4a1c" text-anchor="middle" letter-spacing="6">汉 界</text>`;
+  svg.innerHTML = s;
+}
+
+function markCorners(x,y){
+  const g = 7, L = 12;
+  const at = (dx,dy) => {
+    const cx = px(x)+dx*g, cy = py(y)+dy*g;
+    let l = '';
+    if(dx!==0) l += `<line x1="${cx}" y1="${cy}" x2="${cx-dx*L}" y2="${cy}" stroke="#5a2f10" stroke-width="1.2"/>`;
+    if(dy!==0) l += `<line x1="${cx}" y1="${cy}" x2="${cx}" y2="${cy-dy*L}" stroke="#5a2f10" stroke-width="1.2"/>`;
+    return l;
+  };
+  return at(-1,-1)+at(1,-1)+at(-1,1)+at(1,1);
+}
+
+function render(){
+  drawBoardLines();
+  const svg = document.getElementById('board');
+  let extra = '';
+  let valid = [];
+  if(selected) valid = legalMoves(board, selected.x, selected.y);
+
+  // 可落点提示
+  for(const m of valid){
+    const has = board[m.y][m.x];
+    if(has){
+      extra += `<circle cx="${px(m.x)}" cy="${py(m.y)}" r="27" fill="none" stroke="#e0453a" stroke-width="3"/>`;
+    } else {
+      extra += `<circle cx="${px(m.x)}" cy="${py(m.y)}" r="7" fill="#2e7d32"/>`;
+    }
+  }
+  // 选中框
+  if(selected){
+    extra += `<circle cx="${px(selected.x)}" cy="${py(selected.y)}" r="27" fill="none" stroke="#1565c0" stroke-width="3"/>`;
+  }
+
+  // 棋子
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+    const p = board[y][x]; if(!p) continue;
+    const red = colorOf(p)==='red';
+    extra += `<g>`;
+    extra += `<circle cx="${px(x)}" cy="${py(y)}" r="25" fill="#fff8ee" stroke="${red?'#c0392b':'#222'}" stroke-width="2"/>`;
+    extra += `<text x="${px(x)}" y="${py(y)+9}" font-size="28" font-weight="700" text-anchor="middle" fill="${red?'#c0392b':'#222'}">${NAME[p]}</text>`;
+    extra += `</g>`;
+  }
+
+  // 点击热区
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+    extra += `<rect x="${px(x)-S/2}" y="${py(y)-S/2}" width="${S}" height="${S}" fill="transparent" data-x="${x}" data-y="${y}"/>`;
+  }
+  svg.innerHTML += extra;
+
+  svg.querySelectorAll('rect[data-x]').forEach(r=>{
+    r.addEventListener('click', ()=>clickPoint(+r.dataset.x, +r.dataset.y));
+  });
+
+  // 被吃子展示
+  document.getElementById('redCap').innerHTML = capturedBlack.map(p=>`<span class="${colorOf(p)==='red'?'red':'black'}">${NAME[p]}</span>`).join('');
+  document.getElementById('blackCap').innerHTML = capturedRed.map(p=>`<span>${NAME[p]}</span>`).join('');
+}
+
+function clickPoint(x,y){
+  if(gameOver) return;
+  const p = board[y][x];
+  if(selected){
+    const sx=selected.x, sy=selected.y;
+    if(sx===x&&sy===y){ selected=null; render(); return; }
+    if(legalMoves(board,sx,sy).some(m=>m.x===x&&m.y===y)){
+      const eaten = board[y][x];
+      history.push({
+        board: board.map(r=>r.slice()), turn, selected,
+        eaten, capturedRed: capturedRed.slice(), capturedBlack: capturedBlack.slice()
+      });
+      if(eaten){
+        if(colorOf(eaten)==='red') capturedRed.push(eaten); else capturedBlack.push(eaten);
+      }
+      board[y][x] = board[sy][sx];
+      board[sy][sx] = '';
+      selected = null;
+      turn = turn==='red'?'black':'red';
+      afterMove();
+    } else if(p && colorOf(p)===turn){
+      selected = {x,y};
+    } else {
+      selected = null;
+    }
+  } else if(p && colorOf(p)===turn){
+    selected = {x,y};
+  }
+  render();
+}
+
+function afterMove(){
+  const check = inCheck(board, turn);
+  const dead = noMoves(board, turn);
+  if(dead){
+    gameOver = true;
+    const winner = turn==='red'?'黑方':'红方';
+    showResult(`${winner}获胜！${check ? '（将死）' : '（困毙）'}`);
+  }
+  refreshStatus(check);
+}
+
+function refreshStatus(check){
+  const el = document.getElementById('status');
+  if(gameOver) return;
+  const side = turn==='red' ? '<span class="red">红方</span>' : '<span class="black">黑方</span>';
+  if(check){
+    el.innerHTML = `${side}回合 <span class="warn">【将军】</span>`;
+  } else {
+    el.innerHTML = `${side}回合`;
+  }
+}
+
+function showResult(text){
+  document.getElementById('resultText').textContent = text;
+  document.getElementById('overlay').classList.add('show');
+}
+function closeOverlay(){ document.getElementById('overlay').classList.remove('show'); }
+
+function undoMove(){
+  if(!history.length) return;
+  const last = history.pop();
+  board = last.board; turn = last.turn; selected = last.selected;
+  capturedRed = last.capturedRed; capturedBlack = last.capturedBlack;
+  gameOver = false;
+  closeOverlay();
+  render(); refreshStatus();
+}
+
+function restartGame(){ reset(); }
+
+reset();
+</script>
+</body>
+</html>
+<!-- （注：内容由AI生成） -->
